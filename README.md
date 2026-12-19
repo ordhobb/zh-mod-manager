@@ -35,6 +35,8 @@ On Linux, make sure the binary is executable (`chmod +x ModManager`).
 4. Extract your mod files into `Mods/<ModName>/`, mirroring the game root structure (e.g. `Mods/MyMod/Data/INI/GameData.ini` and `Mods/MyMod/MyMod.big`).
 5. Click **Refresh** in the manager.
 
+note: big files should be named as .big files. if your mod names it differently (.gib, .off) rename these manually first to .big
+
 ## 3. Prepare and Play
 
 1. Click **Prepare** on the mod row.
