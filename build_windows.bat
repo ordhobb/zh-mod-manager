@@ -9,6 +9,7 @@ python -m PyInstaller ^
   --windowed ^
   --name ModManager ^
   --collect-all customtkinter ^
+  --hidden-import send2trash ^
   main.py
 
 if errorlevel 1 (

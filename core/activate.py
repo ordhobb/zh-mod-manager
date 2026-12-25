@@ -13,7 +13,7 @@ from core.big_files import (
     find_nested_bigs,
     get_app_managed_hidden_rel_paths,
 )
-from core.config import AppConfig
+from core.config import AppConfig, save_config
 from core.errors import ActivationError, CollisionError, DirtyStateError, PreflightError
 from core.fs_ops import match_entry_name, path_lexists, safe_move
 from core.launcher import is_game_running
@@ -32,6 +32,7 @@ from core.paths import (
     MOD_BIG_STAGING_SUFFIX,
     RESERVED_TOP_LEVEL_NAMES,
     AppPaths,
+    from_rel_posix,
     get_manager_executable_name,
     is_big_filename,
     is_hidden_big_filename,
@@ -168,11 +169,15 @@ def preflight_check(
 
     warnings = detect_case_warnings(selected, game_entries, case_sensitive=case_sensitive)
 
+    phase0_disable_originals: list[tuple[str, bool, str, str]] = []
     phase1_renames: list[tuple[str, bool, str, str]] = []
     phase2_hide_orig_bigs: list[tuple[str, str, str]] = []
     phase3_moves: list[tuple[str, str, bool, str, str]] = []
     phase4_enables: list[tuple[str, str, str, str]] = []
     baseline_overrides: dict[str, dict[str, str]] = {}
+
+    # Track top-level swapped entries (exact names) so Feature 2 overlap check runs cleanly.
+    swapped_top_entries: dict[str, bool] = {}  # matched_game_name -> game_is_dir
 
     for logical_name in selected:
         disk_name, is_top_big, currently_hidden = entry_map[logical_name]
@@ -212,6 +217,7 @@ def preflight_check(
                 )
 
             game_is_dir = game_entry_path.is_dir()
+            swapped_top_entries[matched_game_name] = game_is_dir
             if mod_is_dir != game_is_dir:
                 warnings.append(
                     f"Type mismatch for '{logical_name}': mod entry is a "
@@ -366,8 +372,72 @@ def preflight_check(
                 )
             )
 
+    # Phase 0: Feature 2 — Disable original files listed per mod.
+    # Runs BEFORE whole-folder swaps; restore reverses it AFTER swapped folders are restored.
+    raw_disable_list = config.get_disable_original(mod_name)
+    # Sort shallowest-first so nested duplicates under a disabled folder are skipped cleanly.
+    sorted_disable_list = sorted(raw_disable_list, key=lambda p: (p.count("/"), p))
+    scheduled_disabled_dirs: list[str] = []
+
+    for rel_path in sorted_disable_list:
+        top_segment = rel_path.split("/", 1)[0]
+        # Overlap with a swapped whole folder or conflicting file: swap takes precedence.
+        matched_swap = match_entry_name(
+            top_segment, swapped_top_entries.keys(), case_sensitive=case_sensitive
+        )
+        if matched_swap is not None:
+            is_swap_dir = swapped_top_entries[matched_swap]
+            if is_swap_dir or rel_path == top_segment:
+                warnings.append(
+                    f"Redundant 'disable original' entry '{rel_path}' skipped "
+                    f"(the mod swaps '{matched_swap}' whole)."
+                )
+                continue
+
+        # Overlap with an ancestor directory already scheduled to be disabled.
+        if any(rel_path == d or rel_path.startswith(d + "/") for d in scheduled_disabled_dirs):
+            warnings.append(
+                f"Redundant 'disable original' entry '{rel_path}' skipped "
+                "(inside a parent folder already being disabled)."
+            )
+            continue
+
+        target_path = from_rel_posix(rel_path, paths.game_root)
+        if not path_lexists(target_path):
+            warnings.append(
+                f"Disable original path no longer exists (skipped): '{rel_path}'"
+            )
+            continue
+
+        off_rel = f"{rel_path}{BACKUP_SUFFIX}"
+        off_path = from_rel_posix(off_rel, paths.game_root)
+        if path_lexists(off_path):
+            raise CollisionError(
+                f"Disable original collision: '{off_path}' already exists. "
+                "Aborting activation before any change (may be a user-made .OFF item)."
+            )
+
+        is_target_dir = target_path.is_dir()
+        if is_target_dir:
+            scheduled_disabled_dirs.append(rel_path)
+
+        phase0_disable_originals.append((rel_path, is_target_dir, rel_path, off_rel))
+
     operations: list[Operation] = []
     next_id = 1
+    for entry_name, is_dir, src, dst in phase0_disable_originals:
+        operations.append(
+            Operation(
+                id=next_id,
+                type="disable_original",
+                entry_name=entry_name,
+                is_dir=is_dir,
+                src=src,
+                dst=dst,
+                status="pending",
+            )
+        )
+        next_id += 1
     for entry_name, is_dir, src, dst in phase1_renames:
         operations.append(
             Operation(
@@ -530,6 +600,8 @@ def activate_mod(
 
         state.status = "active"
         save_state(paths.state_path, state)
+        config.last_used_mod = mod_name
+        save_config(paths.config_path, config)
         if logger:
             logger.info("Mod '%s' is now ACTIVE.", mod_name)
         return ActivationResult(

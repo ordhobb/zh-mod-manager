@@ -51,22 +51,24 @@ def find_casefold_match(name: str, candidates: Iterable[str]) -> Optional[str]:
     return None
 
 
-def atomic_write_json(path: Path, data: Any, retries: int = 5) -> None:
-    """Write JSON atomically using temp file + flush + fsync + os.replace."""
+def write_temp_json(path: Path, data: Any) -> Path:
+    """Write JSON payload to a fsynced sibling temp file and return its Path."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp_path = path.parent / tmp_name
     payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-
     tmp_long = to_long_path(tmp_path)
-    dst_long = to_long_path(path)
-
     with open(tmp_long, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(payload)
         handle.flush()
         os.fsync(handle.fileno())
+    return tmp_path
 
-    # Retry briefly on Windows where antivirus/indexers can briefly lock a target file.
+
+def replace_file_atomic(tmp_path: Path, target_path: Path, retries: int = 5) -> None:
+    """Atomically replace target_path with tmp_path, retrying briefly on Windows locks."""
+    tmp_long = to_long_path(tmp_path)
+    dst_long = to_long_path(target_path)
     last_err: Optional[OSError] = None
     for attempt in range(retries):
         try:
@@ -77,10 +79,23 @@ def atomic_write_json(path: Path, data: Any, retries: int = 5) -> None:
             if not is_windows() or attempt == retries - 1:
                 break
             time.sleep(0.05 * (attempt + 1))
-
-    # Leave the temp file intact only if needed for debugging; raise the original error.
     if last_err is not None:
         raise last_err
+
+
+def refresh_old_backup(path: Path) -> Optional[Path]:
+    """Copy path to '<path>.old' before rewriting it. Returns backup path or None if absent."""
+    if not path_lexists(path):
+        return None
+    backup_path = path.with_name(f"{path.name}.old")
+    shutil.copy2(to_long_path(path), to_long_path(backup_path))
+    return backup_path
+
+
+def atomic_write_json(path: Path, data: Any, retries: int = 5) -> None:
+    """Write JSON atomically using temp file + flush + fsync + os.replace."""
+    tmp_path = write_temp_json(path, data)
+    replace_file_atomic(tmp_path, path, retries=retries)
 
 
 def safe_move(

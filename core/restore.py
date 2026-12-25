@@ -228,6 +228,33 @@ def restore_all(
                 continue
 
             if dst_exists and not src_exists:
+                # For a pending enable_big on a conflicting archive (e.g. INIZH.big.modtmp.OFF -> INIZH.big),
+                # dst_path is the untouched vanilla original if the paired rename_original/move_mod_in never ran!
+                if op.type == "enable_big":
+                    paired_key = match_entry_name(op.entry_name, rename_ops_by_entry.keys())
+                    paired_rename = (
+                        rename_ops_by_entry.get(paired_key) if paired_key is not None else None
+                    )
+                    if (
+                        paired_rename is not None
+                        and paired_rename.status == "pending"
+                        and match_entry_name(paired_rename.src, [op.dst]) is not None
+                        and not path_lexists(from_rel_posix(paired_rename.dst, paths.game_root))
+                    ):
+                        if logger:
+                            logger.info(
+                                "Pending enable_big op #%d never executed (paired rename #%d never ran; "
+                                "'%s' is still the vanilla original); removing from manifest.",
+                                op.id,
+                                paired_rename.id,
+                                op.dst,
+                            )
+                        state.operations = [o for o in state.operations if o.id != op.id]
+                        save_state(paths.state_path, state)
+                        if progress_cb is not None:
+                            progress_cb(idx, total, f"Skipped pending #{op.id}")
+                        continue
+
                 if logger:
                     logger.warning(
                         "Pending op #%d (%s) actually moved on disk before interruption; "

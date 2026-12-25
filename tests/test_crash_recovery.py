@@ -284,17 +284,20 @@ def test_migration_from_v1_state_with_modmgr_bak_and_v1_config(
 
     cfg, cfg_migrated = migrate_config_if_needed(fake_game.config_path)
     assert cfg_migrated
-    assert cfg.schema_version == 2
+    assert cfg.schema_version == 3
     assert (fake_game.manager_dir / "config.json.old").exists()
     assert json.loads((fake_game.manager_dir / "config.json.old").read_text())["schema_version"] == 1
-    assert json.loads(fake_game.config_path.read_text())["schema_version"] == 2
+    assert json.loads(fake_game.config_path.read_text())["schema_version"] == 3
+    assert cfg.get_locked_folders("ModA") == []
+    assert cfg.get_disable_original("ModA") == []
+    assert cfg.get_make_big_undo("ModA") is None
 
     st, st_migrated = migrate_state_if_needed(fake_game.state_path)
     assert st_migrated
-    assert st.schema_version == 2
+    assert st.schema_version == 3
     assert (fake_game.manager_dir / "state.json.old").exists()
     assert json.loads((fake_game.manager_dir / "state.json.old").read_text())["schema_version"] == 1
-    assert json.loads(fake_game.state_path.read_text())["schema_version"] == 2
+    assert json.loads(fake_game.state_path.read_text())["schema_version"] == 3
 
     # Legacy .modmgr_bak state restores cleanly back to byte-identical vanilla.
     res = restore_all(fake_game, config=cfg, is_recovery=True)
@@ -302,3 +305,51 @@ def test_migration_from_v1_state_with_modmgr_bak_and_v1_config(
     assert load_state(fake_game.state_path).is_clean
     assert tree_snapshot(fake_game.game_root, ignore_names={"Mods"}) == vanilla_snapshot
     assert not (fake_game.game_root / "Data.modmgr_bak").exists()
+
+
+def test_migration_from_v2_to_v3_preserves_existing_records(fake_game: AppPaths) -> None:
+    v2_config = {
+        "schema_version": 2,
+        "launch_commands": {"linux": "echo hi", "windows": "generals.exe"},
+        "windows_executable": "generals.exe",
+        "wait_for_process": "",
+        "wait_for_process_timeout_sec": 30,
+        "dry_run": False,
+        "file_selections": {
+            "ModA": {
+                "deselected": ["notes.txt"],
+                "deselected_nested_bigs": ["Data/Opt.big"],
+            }
+        },
+    }
+    fake_game.config_path.write_text(json.dumps(v2_config), encoding="utf-8")
+    v2_state = {
+        "schema_version": 2,
+        "status": "clean",
+        "active_mod": None,
+        "operations": [],
+        "auto_hidden": [
+            {
+                "id": 1,
+                "src": "Mods/ModA/ModA.big",
+                "dst": "Mods/ModA/ModA.big.OFF",
+                "status": "done",
+                "timestamp": "2026-12-19T00:00:00Z",
+            }
+        ],
+    }
+    fake_game.state_path.write_text(json.dumps(v2_state), encoding="utf-8")
+
+    cfg, cfg_mig = migrate_config_if_needed(fake_game.config_path)
+    assert cfg_mig and cfg.schema_version == 3
+    assert cfg.file_selections["ModA"]["deselected"] == ["notes.txt"]
+    assert cfg.file_selections["ModA"]["deselected_nested_bigs"] == ["Data/Opt.big"]
+    assert cfg.get_locked_folders("ModA") == []
+    assert cfg.get_disable_original("ModA") == []
+    assert cfg.get_make_big_undo("ModA") is None
+    assert (fake_game.manager_dir / "config.json.old").exists()
+
+    st, st_mig = migrate_state_if_needed(fake_game.state_path)
+    assert st_mig and st.schema_version == 3
+    assert "Mods/ModA/ModA.big.OFF" in st.app_hidden_dst_set()
+    assert (fake_game.manager_dir / "state.json.old").exists()

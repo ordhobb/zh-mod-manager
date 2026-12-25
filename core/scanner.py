@@ -14,7 +14,9 @@ from core.fs_ops import find_casefold_match, match_entry_name, path_lexists
 from core.paths import (
     MANAGER_DIR_NAME,
     METADATA_PREFIX,
+    MODS_DIR_NAME,
     AppPaths,
+    get_manager_executable_name,
     is_big_filename,
     is_hidden_big_filename,
     is_off_filename,
@@ -288,3 +290,49 @@ def build_mod_tree(
             }
         )
     return top_nodes
+
+
+def build_game_root_tree(
+    game_root: Path,
+    excluded_top_level: Optional[set[str]] = None,
+) -> list[dict[str, Any]]:
+    """Build a tree of GameRoot entries for the 'Disable original files' browser.
+
+    Excludes Mods/, the manager executable, any item already ending in '.OFF',
+    and any item starting with '.modmgr_'. Does not follow symlinks.
+    """
+    excluded = set(excluded_top_level) if excluded_top_level is not None else set()
+    excluded.add(MODS_DIR_NAME)
+    excluded.add(get_manager_executable_name())
+    excluded.add("main.py")
+
+    def _walk(directory: Path, rel_prefix: str, is_root: bool) -> list[dict[str, Any]]:
+        nodes: list[dict[str, Any]] = []
+        try:
+            names = sorted(os.listdir(to_long_path(directory)))
+        except OSError:
+            return nodes
+        for name in names:
+            if is_root and name in excluded:
+                continue
+            if name.startswith(METADATA_PREFIX) or is_off_filename(name):
+                continue
+            full = directory / name
+            is_link = os.path.islink(to_long_path(full))
+            if is_link:
+                continue
+            is_dir = full.is_dir()
+            rel_path = f"{rel_prefix}/{name}" if rel_prefix else name
+            nodes.append(
+                {
+                    "name": name,
+                    "rel_path": rel_path,
+                    "is_dir": is_dir,
+                    "children": _walk(full, rel_path, False) if is_dir else [],
+                }
+            )
+        return nodes
+
+    if not game_root.is_dir():
+        return []
+    return _walk(game_root, "", True)

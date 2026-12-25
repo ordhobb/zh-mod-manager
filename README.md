@@ -35,8 +35,6 @@ On Linux, make sure the binary is executable (`chmod +x ModManager`).
 4. Extract your mod files into `Mods/<ModName>/`, mirroring the game root structure (e.g. `Mods/MyMod/Data/INI/GameData.ini` and `Mods/MyMod/MyMod.big`).
 5. Click **Refresh** in the manager.
 
-note: big files should be named as .big files. if your mod names it differently (.gib, .off) rename these manually first to .big
-
 ## 3. Prepare and Play
 
 1. Click **Prepare** on the mod row.
@@ -64,6 +62,15 @@ If the manager was closed, killed, or lost power while a mod was activating, act
 You can also click **Restore originals** on the Main tab at any time.
 
 ---
+
+## Features
+
+- **Rename mod:** Safely renames the folder and migrates all config/state records atomically (with `.old` backups and rollback on failure). Blocked while the mod is active or state is dirty.
+- **Uninstall mod:** Trash-first via `send2trash` with typed-name confirmation and strict `Mods/` path validation. If trash is unavailable, offers a separate explicit permanent-delete confirmation (never silently falls back).
+- **Orphaned-record cleanup:** Detects records for deleted mod folders on startup/Refresh and offers a non-blocking banner to clean them (blocked if referenced in a dirty `state.json`).
+- **Disable original files:** Per-mod game-root browser in **Choose files** to append `.OFF` to specific original files/folders while active (restored in reverse order; overlaps with swapped folders are skipped with a warning).
+- **Make as `.big` (+ Undo):** Multi-select any files at any depth in **Choose files** to batch-rename to lowercase `.big` with all-or-nothing collision validation, mid-batch rollback, and one-click Undo (auto-hide `.OFF`-aware).
+- **Lock folder:** Padlock toggle on top-level folders in **Choose files** (editable anytime, even while active) to skip them completely during Prepare / Re-sync. Stale locks are pruned on Refresh.
 
 ## Building from source
 

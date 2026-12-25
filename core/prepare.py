@@ -70,6 +70,7 @@ class PrepareResult:
     case_warnings: list[str]
     dry_run: bool
     is_resync: bool
+    skipped_locked_folders: list[str] = field(default_factory=list)
 
 
 def load_prepared_record(prepared_path: Path, mod_name: str = "") -> Optional[PreparedRecord]:
@@ -131,6 +132,8 @@ def prepare_mod(
     to_copy: list[tuple[Path, Path, str]] = []
     already_present = 0
     skipped_symlinks = 0
+    skipped_locked: list[str] = []
+    locked_set = set(config.get_locked_folders(mod_name)) if config is not None else set()
 
     for entry_name in mod_entries:
         mod_entry = mod_dir / entry_name
@@ -140,6 +143,19 @@ def prepare_mod(
                 logger.warning("[%s] Skipping top-level symlink: %s", mod_name, mod_entry)
             continue
         if not mod_entry.is_dir():
+            continue
+
+        # Exact, case-sensitive locked-folder skip (Feature 6).
+        if entry_name in locked_set:
+            skipped_locked.append(entry_name)
+            if logger:
+                prefix = "[DRY RUN] " if dry_run else ""
+                logger.info(
+                    "%s[%s] Skipping locked folder '%s'.",
+                    prefix,
+                    mod_name,
+                    entry_name,
+                )
             continue
 
         matched_game_name = match_entry_name(
@@ -211,6 +227,14 @@ def prepare_mod(
     if logger:
         action = "Re-syncing" if is_resync else "Preparing"
         prefix = "[DRY RUN] " if dry_run else ""
+        if skipped_locked:
+            logger.info(
+                "%s[%s] Skipped %d locked folder(s): %s",
+                prefix,
+                mod_name,
+                len(skipped_locked),
+                ", ".join(skipped_locked),
+            )
         logger.info(
             "%s%s mod '%s': %d file(s) to copy, %d already present.",
             prefix,
@@ -265,4 +289,5 @@ def prepare_mod(
         case_warnings=case_warnings,
         dry_run=dry_run,
         is_resync=is_resync,
+        skipped_locked_folders=skipped_locked,
     )

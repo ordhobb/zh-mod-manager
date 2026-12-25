@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import queue
 import threading
 from collections.abc import Callable
@@ -14,18 +13,43 @@ import customtkinter as ctk
 from core.activate import switch_and_activate_mod
 from core.big_files import get_app_managed_hidden_rel_paths, hide_bigs_in_mods
 from core.config import AppConfig, migrate_config_if_needed, save_config
-from core.errors import CorruptStateError, ModManagerError
+from core.errors import CorruptStateError, ModManagerError, TrashFailedError
 from core.launcher import (
     find_common_game_process_warning,
     launch_and_wait,
     resolve_launch_command,
 )
 from core.logger import setup_logger
+from core.make_big import (
+    apply_make_big_batch,
+    plan_make_big_batch,
+    undo_make_big_batch,
+)
 from core.manifest import ManifestState, load_state, migrate_state_if_needed
-from core.paths import AppPaths, is_hidden_big_filename, is_off_filename, logical_big_key, open_in_file_manager
+from core.mod_ops import (
+    cleanup_orphaned_records,
+    find_orphaned_records,
+    format_size,
+    get_folder_size_bytes,
+    prune_stale_locks,
+    rename_mod,
+    uninstall_mod,
+)
+from core.paths import (
+    AppPaths,
+    is_hidden_big_filename,
+    is_off_filename,
+    logical_big_key,
+    open_in_file_manager,
+)
 from core.prepare import prepare_mod
 from core.restore import restore_all
-from core.scanner import create_mod_folder, list_mod_nested_bigs, list_mod_top_level_entries, list_mods
+from core.scanner import (
+    create_mod_folder,
+    list_mod_nested_bigs,
+    list_mod_top_level_entries,
+    list_mods,
+)
 from ui.file_picker import FilePickerDialog
 from ui.log_view import LogViewTab
 from ui.mod_list import ModListTab
@@ -44,10 +68,9 @@ class ModManagerApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("C&C Generals: Zero Hour — Mod Manager")
-        self.geometry("860x600")
-        self.minsize(720, 480)
+        self.geometry("940x620")
+        self.minsize(780, 500)
 
-        # Thread-safe queues for log lines and worker-thread UI updates.
         self._log_queue: queue.Queue[str] = queue.Queue()
         self._ui_queue: queue.Queue[Callable[[], None]] = queue.Queue()
 
@@ -63,6 +86,7 @@ class ModManagerApp(ctk.CTk):
         self._game_running = False
         self._dirty_blocked = False
         self._corrupt_state = False
+        self._orphans: list[str] = []
 
         # Status banner across the top.
         self._banner = ctk.CTkFrame(self, corner_radius=0, height=34)
@@ -86,9 +110,12 @@ class ModManagerApp(ctk.CTk):
             on_add_mod=self._handle_add_mod,
             on_refresh=self._refresh_mods,
             on_restore=self._handle_restore,
+            on_cleanup_orphans=self._handle_cleanup_orphans,
             on_play=self._handle_play,
             on_prepare=self._handle_prepare,
             on_choose_files=self._handle_choose_files,
+            on_rename=self._handle_rename,
+            on_uninstall=self._handle_uninstall,
             on_open_folder=self._handle_open_folder,
         )
         self._mod_list.pack(fill="both", expand=True)
@@ -114,7 +141,6 @@ class ModManagerApp(ctk.CTk):
         self._check_startup_state()
 
     def _poll_queues(self) -> None:
-        """Drain background log and UI event queues on the Tk main thread."""
         while True:
             try:
                 line = self._log_queue.get_nowait()
@@ -157,7 +183,7 @@ class ModManagerApp(ctk.CTk):
             self._set_banner("Clean — Ready", "#14532d")
 
     def _check_startup_state(self) -> None:
-        """Migrate old v1 manifests, auto-hide live .bigs under Mods/, and detect dirty state."""
+        """Migrate old manifests, auto-hide live .bigs, detect orphans & dirty state."""
         try:
             state, _state_migrated = migrate_state_if_needed(
                 self._paths.state_path,
@@ -175,7 +201,6 @@ class ModManagerApp(ctk.CTk):
             )
             return
 
-        # Auto-hide any live '.big' files under Mods/ outside the active mod (skipped if interrupted).
         if not state.is_interrupted:
             hide_bigs_in_mods(self._paths, config=self._config, logger=self._logger)
             state = load_state(self._paths.state_path)
@@ -193,7 +218,6 @@ class ModManagerApp(ctk.CTk):
             self._show_dirty_recovery_dialog(state)
 
     def _show_dirty_recovery_dialog(self, state: ManifestState) -> None:
-        """Blocking modal prompting one-click restoration of an unfinished session."""
         modal = ctk.CTkToplevel(self)
         modal.title("Unfinished session detected")
         modal.geometry("460x210")
@@ -256,13 +280,22 @@ class ModManagerApp(ctk.CTk):
                 self._dirty_blocked = True
                 self._logger.critical("%s", exc)
 
+        # Prune stale locked_folders entries whose folders no longer exist.
+        prune_stale_locks(self._paths, self._config, logger=self._logger)
+
         active_mod = state.active_mod if state and state.status == "active" else None
         mods = list_mods(self._paths, active_mod=active_mod, logger=self._logger)
 
-        # Log any Linux case-mismatch warnings once per refresh.
         for mod in mods:
             for warn in mod.case_warnings:
                 self._logger.warning("[%s] %s", mod.name, warn)
+
+        # Orphaned-records detection (Feature 4).
+        if state is not None:
+            self._orphans = find_orphaned_records(self._paths, self._config, state)
+        else:
+            self._orphans = []
+        self._mod_list.set_orphan_count(len(self._orphans))
 
         self._mod_list.render_mods(mods, dirty_blocked=self._dirty_blocked)
         self._update_banner_for_state(state)
@@ -274,7 +307,6 @@ class ModManagerApp(ctk.CTk):
         on_success: Callable[[Any], None],
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
-        """Run fn on a background thread while disabling UI buttons."""
         if self._busy:
             return
         self._busy = True
@@ -289,7 +321,7 @@ class ModManagerApp(ctk.CTk):
                     self._busy = False
                     self._game_running = False
                     self._mod_list.set_progress(0.0, f"Failed: {task_name}")
-                    self._refresh_mods()
+                    self._refresh_mods(run_auto_hide=False)
                     self._mod_list.set_busy(False, dirty_blocked=self._dirty_blocked)
                     if on_error is not None:
                         on_error(exc)
@@ -304,7 +336,7 @@ class ModManagerApp(ctk.CTk):
                 self._busy = False
                 self._game_running = False
                 self._mod_list.set_progress(1.0, f"Done: {task_name}")
-                self._refresh_mods()
+                self._refresh_mods(run_auto_hide=False)
                 self._mod_list.set_busy(False, dirty_blocked=self._dirty_blocked)
                 on_success(result)
 
@@ -348,13 +380,254 @@ class ModManagerApp(ctk.CTk):
             self._logger.error("Could not open mod folder '%s': %s", mod_dir, exc)
             messagebox.showerror("Open folder failed", str(exc), parent=self)
 
+    def _handle_rename(self, mod_name: str) -> None:
+        dialog = ctk.CTkInputDialog(
+            text=f"Enter a new name for '{mod_name}':",
+            title="Rename mod",
+        )
+        new_name = dialog.get_input()
+        if new_name is None:
+            return
+
+        def on_ok(res: Any) -> None:
+            prefix = "[DRY RUN] " if res.dry_run else ""
+            messagebox.showinfo(
+                "Rename complete",
+                f"{prefix}Renamed '{res.old_name}' to '{res.new_name}'.",
+                parent=self,
+            )
+
+        self._run_worker(
+            f"Renaming {mod_name}",
+            lambda: rename_mod(
+                self._paths,
+                mod_name,
+                new_name,
+                config=self._config,
+                logger=self._logger,
+            ),
+            on_success=on_ok,
+        )
+
+    def _handle_uninstall(self, mod_name: str) -> None:
+        mod_dir = self._paths.mod_dir(mod_name)
+        size_bytes = get_folder_size_bytes(mod_dir)
+        size_text = format_size(size_bytes)
+
+        modal = ctk.CTkToplevel(self)
+        modal.title(f"Uninstall — {mod_name}")
+        modal.geometry("460x260")
+        modal.resizable(False, False)
+        modal.transient(self)
+        modal.grab_set()
+
+        ctk.CTkLabel(
+            modal,
+            text=f"Uninstall '{mod_name}'?",
+            font=ctk.CTkFont(size=16, weight="bold"),
+            text_color="#f87171",
+        ).pack(pady=(16, 4))
+
+        ctk.CTkLabel(
+            modal,
+            text=(
+                f"Folder size: {size_text}\n"
+                "The folder will be moved to the system trash and all records removed.\n\n"
+                f"Type the mod name ({mod_name}) to confirm:"
+            ),
+            justify="center",
+        ).pack(padx=16, pady=(0, 10))
+
+        confirm_var = ctk.StringVar(value="")
+        entry = ctk.CTkEntry(modal, textvariable=confirm_var, width=280)
+        entry.pack(pady=(0, 12))
+        entry.focus_set()
+
+        btn_row = ctk.CTkFrame(modal, fg_color="transparent")
+        btn_row.pack(pady=(0, 14))
+
+        btn_confirm = ctk.CTkButton(
+            btn_row,
+            text="Move to trash",
+            width=130,
+            fg_color="#b91c1c",
+            hover_color="#991b1b",
+            state="disabled",
+        )
+        btn_confirm.pack(side="left", padx=6)
+
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            width=95,
+            fg_color="#374151",
+            hover_color="#4b5563",
+            command=modal.destroy,
+        ).pack(side="left", padx=6)
+
+        def _on_type(*_args: object) -> None:
+            matched = confirm_var.get() == mod_name
+            btn_confirm.configure(state="normal" if matched else "disabled")
+
+        confirm_var.trace_add("write", _on_type)
+
+        def _execute_uninstall(permanent: bool = False) -> None:
+            typed = confirm_var.get()
+            if not permanent:
+                modal.destroy()
+
+            def on_ok(res: Any) -> None:
+                prefix = "[DRY RUN] " if res.dry_run else ""
+                action = "permanently deleted" if res.used_permanent_delete else "moved to trash"
+                messagebox.showinfo(
+                    "Uninstall complete",
+                    f"{prefix}Mod '{res.mod_name}' ({format_size(res.size_bytes)}) {action}.",
+                    parent=self,
+                )
+
+            def on_err(exc: Exception) -> None:
+                self._logger.error("Uninstall of '%s' failed: %s", mod_name, exc)
+                if isinstance(exc, TrashFailedError) and not permanent:
+                    self._offer_permanent_delete(mod_name, size_text, str(exc))
+                else:
+                    messagebox.showerror("Uninstall failed", str(exc), parent=self)
+
+            self._run_worker(
+                f"Uninstalling {mod_name}",
+                lambda: uninstall_mod(
+                    self._paths,
+                    mod_name,
+                    typed,
+                    config=self._config,
+                    logger=self._logger,
+                    permanent=permanent,
+                ),
+                on_success=on_ok,
+                on_error=on_err,
+            )
+
+        btn_confirm.configure(command=lambda: _execute_uninstall(permanent=False))
+
+    def _offer_permanent_delete(self, mod_name: str, size_text: str, trash_err: str) -> None:
+        """Explicit separate confirmation dialog if moving to system trash failed."""
+        modal = ctk.CTkToplevel(self)
+        modal.title(f"Trash unavailable — {mod_name}")
+        modal.geometry("480x290")
+        modal.resizable(False, False)
+        modal.transient(self)
+        modal.grab_set()
+
+        ctk.CTkLabel(
+            modal,
+            text="Could not move to system trash",
+            font=ctk.CTkFont(size=15, weight="bold"),
+            text_color="#f87171",
+        ).pack(pady=(16, 4))
+
+        ctk.CTkLabel(
+            modal,
+            text=(
+                f"{trash_err}\n\n"
+                "No files or records were changed.\n"
+                f"To DELETE PERMANENTLY ({size_text}, cannot be undone), "
+                f"type '{mod_name}' below:"
+            ),
+            wraplength=440,
+            justify="center",
+        ).pack(padx=16, pady=(0, 10))
+
+        confirm_var = ctk.StringVar(value="")
+        ctk.CTkEntry(modal, textvariable=confirm_var, width=280).pack(pady=(0, 12))
+
+        btn_row = ctk.CTkFrame(modal, fg_color="transparent")
+        btn_row.pack(pady=(0, 14))
+
+        btn_perm = ctk.CTkButton(
+            btn_row,
+            text="Delete permanently",
+            width=155,
+            fg_color="#991b1b",
+            hover_color="#7f1d1d",
+            state="disabled",
+        )
+        btn_perm.pack(side="left", padx=6)
+
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            width=95,
+            fg_color="#374151",
+            hover_color="#4b5563",
+            command=modal.destroy,
+        ).pack(side="left", padx=6)
+
+        def _on_type(*_args: object) -> None:
+            btn_perm.configure(state="normal" if confirm_var.get() == mod_name else "disabled")
+
+        confirm_var.trace_add("write", _on_type)
+
+        def _do_perm() -> None:
+            typed = confirm_var.get()
+            modal.destroy()
+            self._run_worker(
+                f"Permanently deleting {mod_name}",
+                lambda: uninstall_mod(
+                    self._paths,
+                    mod_name,
+                    typed,
+                    config=self._config,
+                    logger=self._logger,
+                    permanent=True,
+                ),
+                on_success=lambda res: messagebox.showinfo(
+                    "Deleted permanently",
+                    f"{'[DRY RUN] ' if res.dry_run else ''}Mod '{res.mod_name}' permanently deleted.",
+                    parent=self,
+                ),
+            )
+
+        btn_perm.configure(command=_do_perm)
+
+    def _handle_cleanup_orphans(self) -> None:
+        if not self._orphans:
+            return
+        names_preview = "\n".join(f"  • {name}" for name in self._orphans)
+        proceed = messagebox.askyesno(
+            "Clean up orphaned records",
+            f"The following mod(s) no longer exist in Mods/:\n\n{names_preview}\n\n"
+            "Remove their saved records from config.json and state.json?\n"
+            "(No game files or mod folders will be touched. Backups will be saved as .old.)",
+            parent=self,
+        )
+        if not proceed:
+            return
+
+        targets = list(self._orphans)
+        self._run_worker(
+            "Cleaning up orphaned records",
+            lambda: cleanup_orphaned_records(
+                self._paths,
+                targets,
+                config=self._config,
+                logger=self._logger,
+            ),
+            on_success=lambda res: messagebox.showinfo(
+                "Cleanup complete",
+                f"{'[DRY RUN] ' if res.dry_run else ''}Removed records for "
+                f"{len(res.removed_mods)} missing mod(s).",
+                parent=self,
+            ),
+        )
+
     def _handle_choose_files(self, mod_name: str) -> None:
         mod_dir = self._paths.mod_dir(mod_name)
         try:
             state = load_state(self._paths.state_path)
             app_hidden = state.app_hidden_dst_set()
+            is_mod_active = state.active_mod == mod_name and not state.is_clean
         except CorruptStateError:
             app_hidden = set()
+            is_mod_active = False
 
         managed_rels = get_app_managed_hidden_rel_paths(self._paths, mod_name, app_hidden)
         disk_entries = list_mod_top_level_entries(mod_dir)
@@ -369,12 +642,16 @@ class ModManagerApp(ctk.CTk):
         nested_bigs = list_mod_nested_bigs(mod_dir, app_managed_hidden_rels=managed_rels)
         selected_top = self._config.get_effective_selection(mod_name, logical_entries)
         selected_nested = self._config.get_effective_nested_bigs(mod_name, nested_bigs)
+        locked = self._config.get_locked_folders(mod_name)
+        disable_orig = self._config.get_disable_original(mod_name)
+        has_undo = self._config.get_make_big_undo(mod_name) is not None
 
         def on_save(
             new_selected_top: list[str],
             all_top: list[str],
             new_selected_nested: list[str],
             all_nested: list[str],
+            new_disable_orig: list[str],
         ) -> None:
             self._config.set_mod_selection(
                 mod_name,
@@ -383,24 +660,134 @@ class ModManagerApp(ctk.CTk):
                 selected_nested_bigs=new_selected_nested,
                 current_nested_bigs=all_nested,
             )
-            save_config(self._paths.config_path, self._config)
+            self._config.set_disable_original(mod_name, new_disable_orig)
+            save_config(self._paths.config_path, self._config, backup_old=True)
             self._logger.info(
-                "Updated selection for '%s': %d/%d top-level entry(s), %d/%d nested .big(s) selected.",
+                "Updated selection for '%s': %d/%d top-level, %d/%d nested .big(s), "
+                "%d disabled original(s).",
                 mod_name,
                 len(new_selected_top),
                 len(all_top),
                 len(new_selected_nested),
                 len(all_nested),
+                len(new_disable_orig),
             )
 
-        FilePickerDialog(
+        def on_toggle_lock(folder_name: str) -> bool:
+            new_locked = self._config.toggle_locked_folder(mod_name, folder_name)
+            save_config(self._paths.config_path, self._config, backup_old=True)
+            self._logger.info(
+                "[%s] Folder '%s' %s.",
+                mod_name,
+                folder_name,
+                "locked" if new_locked else "unlocked",
+            )
+            return new_locked
+
+        def on_make_big(selected_rels: list[str]) -> tuple[bool, set[str], bool]:
+            plan = plan_make_big_batch(mod_dir, selected_rels)
+            if not plan.is_valid:
+                messagebox.showerror(
+                    "Make as .big validation failed",
+                    "No files were changed:\n\n- " + "\n- ".join(plan.errors),
+                    parent=picker,
+                )
+                return False, managed_rels, self._config.get_make_big_undo(mod_name) is not None
+
+            lines = [f"  • {r.old_rel}  →  {r.new_rel}" for r in plan.renames]
+            if plan.skipped_already_big:
+                lines.append("")
+                lines.append(f"Skipped (already .big/.big.OFF): {len(plan.skipped_already_big)}")
+                for s in plan.skipped_already_big:
+                    lines.append(f"  - {s}")
+
+            if not plan.renames:
+                messagebox.showinfo(
+                    "Make as .big",
+                    "All ticked files are already '.big' (nothing to rename).\n\n"
+                    + "\n".join(lines),
+                    parent=picker,
+                )
+                return False, managed_rels, self._config.get_make_big_undo(mod_name) is not None
+
+            proceed = messagebox.askyesno(
+                "Confirm 'Make as .big'",
+                f"Rename {len(plan.renames)} file(s) inside '{mod_name}'?\n\n"
+                + "\n".join(lines),
+                parent=picker,
+            )
+            if not proceed:
+                return False, managed_rels, self._config.get_make_big_undo(mod_name) is not None
+
+            try:
+                apply_make_big_batch(
+                    self._paths,
+                    mod_name,
+                    selected_rels,
+                    self._config,
+                    logger=self._logger,
+                )
+                hide_bigs_in_mods(self._paths, config=self._config, logger=self._logger)
+            except ModManagerError as exc:
+                self._logger.error("[%s] Make as .big failed: %s", mod_name, exc)
+                messagebox.showerror("Make as .big failed", str(exc), parent=picker)
+                return False, managed_rels, self._config.get_make_big_undo(mod_name) is not None
+
+            self._refresh_mods(run_auto_hide=False)
+            fresh_state = load_state(self._paths.state_path)
+            fresh_managed = get_app_managed_hidden_rel_paths(
+                self._paths, mod_name, fresh_state.app_hidden_dst_set()
+            )
+            return True, fresh_managed, self._config.get_make_big_undo(mod_name) is not None
+
+        def on_undo_make_big() -> tuple[bool, set[str], bool]:
+            undo_rec = self._config.get_make_big_undo(mod_name)
+            if not undo_rec:
+                return False, managed_rels, False
+            lines = [f"  • {r['to']}  →  {r['from']}" for r in undo_rec["renames"]]
+            proceed = messagebox.askyesno(
+                "Undo 'Make as .big'",
+                f"Reverse the last 'Make as .big' batch ({len(lines)} file(s))?\n\n"
+                + "\n".join(lines),
+                parent=picker,
+            )
+            if not proceed:
+                return False, managed_rels, True
+            try:
+                undo_make_big_batch(
+                    self._paths,
+                    mod_name,
+                    self._config,
+                    logger=self._logger,
+                )
+            except ModManagerError as exc:
+                self._logger.error("[%s] Undo 'Make as .big' failed: %s", mod_name, exc)
+                messagebox.showerror("Undo failed", str(exc), parent=picker)
+                return False, managed_rels, True
+
+            self._refresh_mods(run_auto_hide=False)
+            fresh_state = load_state(self._paths.state_path)
+            fresh_managed = get_app_managed_hidden_rel_paths(
+                self._paths, mod_name, fresh_state.app_hidden_dst_set()
+            )
+            return True, fresh_managed, self._config.get_make_big_undo(mod_name) is not None
+
+        picker = FilePickerDialog(
             self,
             mod_name,
             mod_dir,
+            self._paths.game_root,
             selected_top,
             on_save,
+            is_mod_active=is_mod_active,
             app_managed_hidden_rels=managed_rels,
             selected_nested_bigs=selected_nested,
+            locked_folders=locked,
+            disable_original=disable_orig,
+            has_make_big_undo=has_undo,
+            on_toggle_lock=on_toggle_lock,
+            on_make_big=on_make_big,
+            on_undo_make_big=on_undo_make_big,
         )
 
     def _handle_prepare(self, mod_name: str) -> None:
@@ -423,7 +810,6 @@ class ModManagerApp(ctk.CTk):
                 logger=self._logger,
                 progress_cb=progress_cb,
             )
-            # Also auto-hide any live '.big' files (including legacy live filler .bigs).
             hide_bigs_in_mods(self._paths, config=self._config, logger=self._logger)
             return prep_res
 
@@ -435,17 +821,18 @@ class ModManagerApp(ctk.CTk):
                 f"Files copied: {res.copied_count}\n"
                 f"Already present (kept): {res.already_present_count}"
             )
+            if res.skipped_locked_folders:
+                msg += (
+                    f"\nSkipped {len(res.skipped_locked_folders)} locked folders: "
+                    + ", ".join(res.skipped_locked_folders)
+                )
             if res.skipped_symlinks:
                 msg += f"\nSymlinks skipped: {res.skipped_symlinks}"
             if res.case_warnings:
                 msg += f"\nCase warnings: {len(res.case_warnings)} (see Log tab)"
             messagebox.showinfo(f"{action} complete", msg, parent=self)
 
-        self._run_worker(
-            f"Preparing {mod_name}",
-            task,
-            on_success=on_ok,
-        )
+        self._run_worker(f"Preparing {mod_name}", task, on_success=on_ok)
 
     def _handle_restore(self, is_recovery: bool = False) -> None:
         def progress_cb(current: int, total: int, desc: str) -> None:
@@ -503,7 +890,6 @@ class ModManagerApp(ctk.CTk):
             )
             return
 
-        # Optional non-blocking warning on Linux if a known game binary is spotted.
         proc_warn = find_common_game_process_warning(self._config)
         if proc_warn:
             self._logger.warning("%s", proc_warn)
@@ -597,18 +983,27 @@ class ModManagerApp(ctk.CTk):
         self._set_banner("GAME RUNNING — DON'T CLOSE THIS WINDOW", "#b91c1c")
 
     def _handle_save_settings(self, updated: AppConfig) -> None:
+        # Preserve runtime-updated per-mod records & last_used_mod when saving Settings tab.
+        updated.last_used_mod = self._config.last_used_mod
+        updated.file_selections = self._config.file_selections
+        updated.disable_original = self._config.disable_original
+        updated.locked_folders = self._config.locked_folders
+        updated.make_big_undo = self._config.make_big_undo
         self._config = updated
-        save_config(self._paths.config_path, updated)
+        save_config(self._paths.config_path, updated, backup_old=True)
         self._logger.info(
             "Settings saved (dry_run=%s, wait_for_process=%r).",
             updated.dry_run,
             updated.wait_for_process,
         )
         self._refresh_mods()
-        messagebox.showinfo("Settings saved", "Configuration saved to Mods/_manager/config.json.", parent=self)
+        messagebox.showinfo(
+            "Settings saved",
+            "Configuration saved to Mods/_manager/config.json.",
+            parent=self,
+        )
 
     def _on_close_requested(self) -> None:
-        """Warn if a mod is active or the game is still running before closing."""
         if self._game_running:
             proceed = messagebox.askyesno(
                 "Game is running",

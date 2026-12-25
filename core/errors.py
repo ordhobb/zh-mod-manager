@@ -56,3 +56,7 @@ class RestoreError(ModManagerError):
     def __init__(self, message: str, errors: Optional[list[str]] = None) -> None:
         super().__init__(message)
         self.errors: list[str] = errors or []
+
+
+class TrashFailedError(ModManagerError):
+    """Raised when moving a mod folder to the system trash fails or is unavailable."""

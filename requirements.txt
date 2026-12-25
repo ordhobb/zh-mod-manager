@@ -1,4 +1,5 @@
 customtkinter>=5.2.2
 psutil>=5.9.0
+send2trash>=1.8.2
 pytest>=8.0.0
 pyinstaller>=6.0.0

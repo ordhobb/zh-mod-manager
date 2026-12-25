@@ -12,15 +12,16 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.errors import CorruptStateError
-from core.fs_ops import atomic_write_json, path_lexists
-from core.paths import to_long_path
+from core.fs_ops import atomic_write_json, path_lexists, refresh_old_backup
+from core.paths import MODS_DIR_NAME, to_long_path
 
-STATE_SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 3
 BASELINE_SCHEMA_VERSION = 2
 
 VALID_STATES = frozenset({"clean", "activating", "active", "restoring"})
 VALID_OP_TYPES = frozenset(
     {
+        "disable_original",
         "rename_original",
         "move_mod_in",
         "hide_mod_big",
@@ -159,6 +160,79 @@ class ManifestState:
             )
         )
 
+    def remove_auto_hidden_for_dsts(self, dsts: set[str]) -> int:
+        """Remove auto_hidden entries whose dst is in dsts. Returns removed count."""
+        before = len(self.auto_hidden)
+        self.auto_hidden = [e for e in self.auto_hidden if e.dst not in dsts]
+        return before - len(self.auto_hidden)
+
+    @staticmethod
+    def _extract_mod_name_from_rel(rel_posix: str) -> Optional[str]:
+        """Extract '<ModName>' from 'Mods/<ModName>/...' if present."""
+        prefix = f"{MODS_DIR_NAME}/"
+        if not rel_posix.startswith(prefix):
+            return None
+        rest = rel_posix[len(prefix) :]
+        mod_name = rest.split("/", 1)[0]
+        if not mod_name or mod_name == "_manager":
+            return None
+        return mod_name
+
+    def referenced_mod_names(self) -> set[str]:
+        """Return every mod name referenced in active_mod, operations, or auto_hidden."""
+        names: set[str] = set()
+        if self.active_mod:
+            names.add(self.active_mod)
+        for op in self.operations:
+            for p in (op.src, op.dst):
+                m = self._extract_mod_name_from_rel(p)
+                if m:
+                    names.add(m)
+        for entry in self.auto_hidden:
+            for p in (entry.src, entry.dst):
+                m = self._extract_mod_name_from_rel(p)
+                if m:
+                    names.add(m)
+        return names
+
+    def operations_referencing_mod(self, mod_name: str) -> list[Operation]:
+        """Return any active/pending operations touching Mods/<mod_name>/ or owned by mod_name."""
+        if self.active_mod == mod_name and self.operations:
+            return list(self.operations)
+        prefix = f"{MODS_DIR_NAME}/{mod_name}/"
+        return [
+            op
+            for op in self.operations
+            if op.src.startswith(prefix) or op.dst.startswith(prefix)
+        ]
+
+    def rename_mod_history(self, old_name: str, new_name: str) -> None:
+        """Update auto_hidden history paths from Mods/<old_name>/ to Mods/<new_name>/."""
+        old_prefix = f"{MODS_DIR_NAME}/{old_name}/"
+        new_prefix = f"{MODS_DIR_NAME}/{new_name}/"
+        for entry in self.auto_hidden:
+            if entry.src.startswith(old_prefix):
+                entry.src = new_prefix + entry.src[len(old_prefix) :]
+            if entry.dst.startswith(old_prefix):
+                entry.dst = new_prefix + entry.dst[len(old_prefix) :]
+        if self.active_mod == old_name:
+            self.active_mod = new_name
+
+    def delete_mod_history(self, mod_name: str) -> int:
+        """Remove auto_hidden history entries referencing Mods/<mod_name>/. Returns removed count."""
+        prefix = f"{MODS_DIR_NAME}/{mod_name}/"
+        before = len(self.auto_hidden)
+        self.auto_hidden = [
+            e
+            for e in self.auto_hidden
+            if not (e.src.startswith(prefix) or e.dst.startswith(prefix))
+        ]
+        return before - len(self.auto_hidden)
+
+    def clone(self) -> ManifestState:
+        """Return a deep copy of this ManifestState."""
+        return ManifestState.from_dict(self.to_dict())
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
@@ -240,8 +314,15 @@ def load_state(path: Path) -> ManifestState:
         ) from exc
 
 
-def save_state(path: Path, state: ManifestState) -> None:
+def save_state(
+    path: Path,
+    state: ManifestState,
+    *,
+    backup_old: bool = False,
+) -> None:
     """Persist state.json atomically with updated UTC timestamp."""
+    if backup_old:
+        refresh_old_backup(path)
     state.schema_version = STATE_SCHEMA_VERSION
     state.updated_at = utc_now_iso()
     atomic_write_json(path, state.to_dict())
@@ -251,10 +332,10 @@ def migrate_state_if_needed(
     path: Path,
     logger: Optional[logging.Logger] = None,
 ) -> tuple[ManifestState, bool]:
-    """Upgrade an older state.json (v1) to schema v2, backing up to state.json.old first.
+    """Upgrade an older state.json (v1/v2) to schema v3, backing up to state.json.old first.
 
     Preserves any in-flight operations (including legacy '.modmgr_bak' entries) untouched.
-    Never overwrites an existing state.json.old.
+    Never overwrites an existing state.json.old during migration.
     """
     if not path_lexists(path):
         return clean_state(), False

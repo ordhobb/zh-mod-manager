@@ -130,6 +130,19 @@ def logical_big_key(rel_posix: str) -> str:
     return rel_posix
 
 
+def is_strictly_inside(child: Path, parent: Path) -> bool:
+    """Return True if resolved child is strictly inside resolved parent (never equal)."""
+    resolved_parent = parent.resolve(strict=False)
+    resolved_child = child.resolve(strict=False)
+    if resolved_child == resolved_parent:
+        return False
+    try:
+        resolved_child.relative_to(resolved_parent)
+        return True
+    except ValueError:
+        return False
+
+
 def validate_mod_name(name: str, mods_dir: Optional[Path] = None) -> str:
     """Validate a new mod folder name. Raises ValidationError on unsafe names."""
     cleaned = name.strip()
@@ -145,6 +158,8 @@ def validate_mod_name(name: str, mods_dir: Optional[Path] = None) -> str:
         raise ValidationError("Mod name cannot be '.' or '..'.")
     if cleaned.startswith("."):
         raise ValidationError("Mod name cannot start with '.' (hidden or manager metadata).")
+    if cleaned.startswith("_"):
+        raise ValidationError("Mod name cannot start with '_' (reserved prefix).")
     if cleaned.lower() == MANAGER_DIR_NAME.lower():
         raise ValidationError(f"Mod name '{MANAGER_DIR_NAME}' is reserved.")
     if cleaned.endswith(BACKUP_SUFFIX):

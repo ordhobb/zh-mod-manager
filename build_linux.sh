@@ -15,6 +15,7 @@ python3 -m PyInstaller \
   --windowed \
   --name ModManager \
   --collect-all customtkinter \
+  --hidden-import send2trash \
   main.py
 
 echo "Built portable Linux binary: dist/ModManager"

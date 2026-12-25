@@ -84,6 +84,7 @@ def test_case_sensitive_matching_and_near_match_warning_on_linux(fake_game: AppP
         ".hidden",
         ".modmgr_temp",
         "_manager",
+        "_custom",
         "CON",
         "nul.txt",
         "bad:name",
